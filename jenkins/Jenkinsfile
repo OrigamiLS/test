@@ -1,0 +1,107 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_REGISTRY = credentials('docker-registry-url')
+        DOCKER_CREDENTIALS = credentials('docker-hub-credentials')
+        SERVER_IP = credentials('server-ip')
+        SSH_CREDENTIALS = credentials('server-ssh-credentials')
+        DEPLOY_DIR = '/opt/blog'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Test Backend') {
+            steps {
+                dir('backend') {
+                    sh '''
+                        python -m venv venv
+                        . venv/bin/activate
+                        pip install -r requirements.txt
+                        pytest -v
+                    '''
+                }
+            }
+        }
+
+        stage('Build Docker Images') {
+            steps {
+                script {
+                    sh '''
+                        docker-compose build
+                    '''
+                }
+            }
+        }
+
+        stage('Push Docker Images') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    sh '''
+                        echo $DOCKER_CREDENTIALS_PSW | docker login -u $DOCKER_CREDENTIALS_USR --password-stdin
+                        docker-compose push
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Server') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    sshagent(credentials: ['server-ssh-credentials']) {
+                        sh '''
+                            ssh -o StrictHostKeyChecking=no $SSH_CREDENTIALS_USR@$SERVER_IP "
+                                mkdir -p ${DEPLOY_DIR}
+                            "
+                            scp -o StrictHostKeyChecking=no docker-compose.yml .env nginx/nginx.conf $SSH_CREDENTIALS_USR@$SERVER_IP:${DEPLOY_DIR}/
+                            ssh -o StrictHostKeyChecking=no $SSH_CREDENTIALS_USR@$SERVER_IP "
+                                cd ${DEPLOY_DIR}
+                                docker-compose pull
+                                docker-compose down
+                                docker-compose up -d
+                                docker system prune -f
+                            "
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Health Check') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    sh '''
+                        sleep 10
+                        curl -f http://$SERVER_IP/health || exit 1
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
+        }
+        success {
+            echo 'Deployment successful!'
+        }
+        failure {
+            echo 'Deployment failed!'
+        }
+    }
+}
